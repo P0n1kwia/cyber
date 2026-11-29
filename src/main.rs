@@ -1,4 +1,8 @@
-use authlab::{AppState, bootstrap, db};
+use authlab::{
+    AppState,
+    audit::{self, Action, AuditEvent, AuditLog, Outcome},
+    bootstrap, db,
+};
 
 const DB_FILE: &str = "authlab.sqlite";
 const ADDR: &str = "127.0.0.1:3000";
@@ -38,7 +42,16 @@ async fn main() {
         return;
     }
 
-    let app = authlab::build_router(AppState::new(conn));
+    let audit_log = AuditLog::open(audit::LOG_FILE)
+        .unwrap_or_else(|e| fail(format!("dziennik {}: {e}", audit::LOG_FILE)));
+    audit_log
+        .record(
+            &AuditEvent::new(Action::ServerStart, Outcome::Success)
+                .desc(format!("uruchomienie serwera na {ADDR}")),
+        )
+        .unwrap_or_else(|e| fail(format!("zapis do dziennika {}: {e}", audit::LOG_FILE)));
+
+    let app = authlab::build_router(AppState::new(conn, audit_log));
     let listener = tokio::net::TcpListener::bind(ADDR)
         .await
         .unwrap_or_else(|e| fail(format!("nie można nasłuchiwać na {ADDR}: {e}")));

@@ -1,5 +1,6 @@
 
 
+pub mod audit;
 pub mod bootstrap;
 pub mod canary;
 pub mod captcha;
