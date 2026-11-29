@@ -4,6 +4,7 @@
 use crate::models::now;
 use chrono::DateTime;
 use std::{
+    fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     net::IpAddr,
@@ -16,6 +17,88 @@ pub const LOG_FILE: &str = "logs/security.log";
 
 /// Separator pól w linii dziennika.
 pub const FIELD_SEP: &str = " | ";
+
+pub const MAX_USER_LEN: usize = 64;
+pub const MAX_DESC_LEN: usize = 512;
+pub const TRUNCATED_MARK: &str = "…[obcięto]";
+
+/// Ochrona przed log injection: znaki końca linii, separator pól, znaki sterujące
+/// i znaki zmieniające kierunek tekstu zapisuje jako sekwencje ucieczki; za długie wartości obcina.
+pub fn sanitize(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars.saturating_mul(4)));
+    let mut chars = input.chars();
+    for c in chars.by_ref().take(max_chars) {
+        match c {
+            '\\' => out.push_str(r"\\"),
+            '|' => out.push_str(r"\|"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if needs_escape(c) => {
+                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    if chars.next().is_some() {
+        out.push_str(TRUNCATED_MARK);
+    }
+    out
+}
+
+fn needs_escape(c: char) -> bool {
+    c.is_control() // C0, DEL, C1 (w tym NEL U+0085)
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}'          // separator linii / akapitu
+            | '\u{200B}'..='\u{200F}'        // znaki zerowej szerokości, LRM, RLM
+            | '\u{202A}'..='\u{202E}'        // osadzenia i nadpisania kierunku (RLO)
+            | '\u{2066}'..='\u{2069}'        // izolacje kierunku
+            | '\u{FEFF}'
+        )
+}
+
+/// Odwrotność `sanitize` (bez obcięcia) – do wyświetlania wpisów. Nieznane sekwencje zostają bez zmian.
+pub fn unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('\\') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos + 1..];
+        let simple = match tail.chars().next() {
+            Some('\\') => Some('\\'),
+            Some('|') => Some('|'),
+            Some('n') => Some('\n'),
+            Some('r') => Some('\r'),
+            Some('t') => Some('\t'),
+            _ => None,
+        };
+        if let Some(c) = simple {
+            out.push(c);
+            rest = &tail[1..];
+            continue;
+        }
+        let unicode = tail
+            .strip_prefix("u{")
+            .and_then(|t| t.find('}').map(|end| (&t[..end], end + 3)))
+            .and_then(|(hex, len)| {
+                let c = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+                Some((c, len))
+            });
+        match unicode {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &tail[len..];
+            }
+            None => {
+                out.push('\\');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 /// Typ zdarzenia – po nim przeglądarka logów filtruje wpisy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +254,10 @@ impl AuditEvent {
 
 
     pub fn to_line(&self) -> String {
-        let user = self.user.as_deref().unwrap_or("-");
+        let user = match self.user.as_deref() {
+            Some(u) => sanitize(u, MAX_USER_LEN),
+            None => "-".into(),
+        };
         let ip = self.ip.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into());
         [
             self.timestamp_utc(),
@@ -179,7 +265,7 @@ impl AuditEvent {
             format!("ip={ip}"),
             format!("action={}", self.action.as_str()),
             format!("result={}", self.outcome.as_str()),
-            format!("desc={}", self.description),
+            format!("desc={}", sanitize(&self.description, MAX_DESC_LEN)),
         ]
         .join(FIELD_SEP)
     }
@@ -263,6 +349,72 @@ mod tests {
         for o in [Outcome::Success, Outcome::Failure] {
             assert_eq!(Outcome::parse(o.as_str()), Some(o));
         }
+    }
+
+    #[test]
+    fn newline_in_login_cannot_forge_next_entry() {
+        let forged = "jan\n2025-11-29T17:25:04Z | user=admin | ip=127.0.0.1 | action=LOGIN | result=SUKCES | desc=";
+        let line = AuditEvent::new(Action::Login, Outcome::Failure)
+            .at(1_764_437_103)
+            .user(forged)
+            .desc("błędne hasło")
+            .to_line();
+
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(line.split(FIELD_SEP).count(), 6);
+        assert!(line.contains(r"user=jan\n2025-11-29T17:25:04Z \| user=admin \| ip=127.0.0.1"));
+        assert!(line.ends_with("action=LOGIN | result=BŁĄD | desc=błędne hasło"));
+    }
+
+    #[test]
+    fn crlf_tab_and_separator_are_escaped() {
+        assert_eq!(sanitize("a\r\nb\tc|d\\e", 100), r"a\r\nb\tc\|d\\e");
+    }
+
+    #[test]
+    fn unicode_line_breaks_and_bidi_overrides_are_escaped() {
+        assert_eq!(
+            sanitize("a\u{2028}b\u{0085}c\u{202E}d\u{1B}[31m", 100),
+            r"a\u{2028}b\u{0085}c\u{202E}d\u{001B}[31m"
+        );
+    }
+
+    #[test]
+    fn regular_text_is_unchanged() {
+        let s = "Zażółć gęślą jaźń – user@example.com (min_length 12→8)";
+        assert_eq!(sanitize(s, 100), s);
+    }
+
+    #[test]
+    fn long_values_are_truncated() {
+        let ev = AuditEvent::new(Action::Login, Outcome::Failure)
+            .at(0)
+            .user("x".repeat(MAX_USER_LEN + 10));
+        let expected = format!("user={}{TRUNCATED_MARK} |", "x".repeat(MAX_USER_LEN));
+        assert!(ev.to_line().contains(&expected));
+        assert_eq!(sanitize("yyyyy", 5), "yyyyy");
+    }
+
+    #[test]
+    fn unescape_reverses_sanitize() {
+        let original = "jan\r\n | x=\\n \t\u{2028}\u{202E}\u{7F} ąę";
+        assert_eq!(unescape(&sanitize(original, 1000)), original);
+        assert_eq!(unescape(r"a\qb\u{zz}c\u{110000}d\"), r"a\qb\u{zz}c\u{110000}d\");
+    }
+
+    #[test]
+    fn injected_entry_is_written_as_single_line() {
+        let path = temp_log("inject");
+        let log = AuditLog::open(&path).unwrap();
+        log.record(
+            &AuditEvent::new(Action::Login, Outcome::Failure)
+                .user("x\r\n2025-01-01T00:00:00Z | user=admin | action=LOGIN | result=SUKCES")
+                .desc("a\u{2028}b"),
+        )
+        .unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
