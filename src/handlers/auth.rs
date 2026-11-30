@@ -1,5 +1,7 @@
 use crate::{
-    canary, db,
+    canary,
+    client_ip::ClientIp,
+    db,
     error::{AppError, AppResult},
     models::now,
     password, policy,
@@ -10,14 +12,13 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{ConnectInfo, State},
+    extract::State,
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
 };
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
 
 #[derive(Deserialize)]
 pub struct LoginReq {
@@ -58,11 +59,9 @@ fn ip_limited(secs_left: i64) -> AppError {
 /// POST /api/login – identyfikacja (login) i uwierzytelnienie (hasło).
 pub async fn login(
     State(st): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<LoginReq>,
 ) -> AppResult<Response> {
-    // Adres bierzemy z połączenia, a nie z nagłówków (X-Forwarded-For można podrobić).
-    let ip = addr.ip().to_canonical();
 
     if req.username.trim().eq_ignore_ascii_case(canary::TRAP_USERNAME) {
         canary::trap_triggered(req.username.trim());

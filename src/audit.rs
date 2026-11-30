@@ -1,12 +1,13 @@
 //! Dziennik zdarzeń bezpieczeństwa.
 
 
-use crate::models::now;
+use crate::{models::now, password::hex};
 use chrono::DateTime;
+use md5::{Digest, Md5};
 use std::{
     fmt::Write as _,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -272,9 +273,46 @@ impl AuditEvent {
 }
 
 
+pub const HASH_FIELD: &str = "md5=";
+
+/// MD5 treści wpisu (szesnastkowo).
+pub fn md5_hex(content: &str) -> String {
+    hex(&Md5::digest(content.as_bytes()))
+}
+
+pub fn entry_line(seq: u64, event: &AuditEvent) -> String {
+    let content = format!("seq={seq}{FIELD_SEP}{}", event.to_line());
+    let hash = md5_hex(&content);
+    format!("{content}{FIELD_SEP}{HASH_FIELD}{hash}")
+}
+
+/// Dzieli linię na treść objętą skrótem i zapisany skrót.
+pub fn split_hash(line: &str) -> Option<(&str, &str)> {
+    line.rsplit_once(&format!("{FIELD_SEP}{HASH_FIELD}"))
+}
+
+/// Czy zapisany skrót zgadza się z treścią linii.
+pub fn hash_matches(line: &str) -> bool {
+    split_hash(line).is_some_and(|(content, hash)| md5_hex(content) == hash)
+}
+
+/// Numer kolejny wpisu (pierwsze pole linii).
+pub fn parse_seq(line: &str) -> Option<u64> {
+    line.strip_prefix("seq=")?
+        .split(FIELD_SEP)
+        .next()?
+        .parse()
+        .ok()
+}
+
+struct Writer {
+    file: File,
+    next_seq: u64,
+}
+
 pub struct AuditLog {
     path: PathBuf,
-    file: Mutex<File>,
+    writer: Mutex<Writer>,
 }
 
 impl AuditLog {
@@ -283,10 +321,24 @@ impl AuditLog {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&path)?;
+        // numeracja jest kontynuowana po restarcie serwera
+        let last_seq = BufReader::new(&file)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|l| parse_seq(&l))
+            .max()
+            .unwrap_or(0);
         Ok(AuditLog {
             path,
-            file: Mutex::new(file),
+            writer: Mutex::new(Writer {
+                file,
+                next_seq: last_seq + 1,
+            }),
         })
     }
 
@@ -295,11 +347,13 @@ impl AuditLog {
     }
 
     pub fn record(&self, event: &AuditEvent) -> io::Result<()> {
-        let mut line = event.to_line();
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut line = entry_line(w.next_seq, event);
         line.push('\n');
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        file.write_all(line.as_bytes())?;
-        file.sync_data()
+        w.file.write_all(line.as_bytes())?;
+        w.file.sync_data()?;
+        w.next_seq += 1;
+        Ok(())
     }
 }
 
@@ -414,6 +468,71 @@ mod tests {
         .unwrap();
         let content = fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn entry_line_ends_with_md5_of_content() {
+        let ev = AuditEvent::new(Action::Login, Outcome::Success)
+            .at(1_764_437_103)
+            .user("jan")
+            .ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let line = entry_line(7, &ev);
+        let content = format!("seq=7 | {}", ev.to_line());
+        assert_eq!(line, format!("{content} | md5={}", md5_hex(&content)));
+        assert_eq!(split_hash(&line).unwrap().0, content);
+        assert_eq!(parse_seq(&line), Some(7));
+        assert!(hash_matches(&line));
+    }
+
+    #[test]
+    fn md5_matches_reference_value() {
+        assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn modified_entry_fails_hash_check() {
+        let line = entry_line(
+            1,
+            &AuditEvent::new(Action::Login, Outcome::Failure).at(0).user("jan"),
+        );
+        assert!(!hash_matches(&line.replace("result=BŁĄD", "result=SUKCES")));
+        assert!(!hash_matches(&line.replace("seq=1 ", "seq=2 ")));
+        assert!(!hash_matches(&line.replace("user=jan", "user=ewa")));
+        assert!(!hash_matches("bez skrótu"));
+    }
+
+    #[test]
+    fn injected_md5_field_does_not_fool_split() {
+        let line = entry_line(
+            1,
+            &AuditEvent::new(Action::Login, Outcome::Failure)
+                .at(0)
+                .desc("x | md5=00000000000000000000000000000000"),
+        );
+        assert!(hash_matches(&line));
+        assert_eq!(line.matches(" | md5=").count(), 1);
+    }
+
+    #[test]
+    fn seq_continues_after_reopen() {
+        let path = temp_log("seq");
+        {
+            let log = AuditLog::open(&path).unwrap();
+            for _ in 0..3 {
+                log.record(&AuditEvent::new(Action::Login, Outcome::Success))
+                    .unwrap();
+            }
+        }
+        let log = AuditLog::open(&path).unwrap();
+        log.record(&AuditEvent::new(Action::Logout, Outcome::Success))
+            .unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        let seqs: Vec<u64> = content.lines().filter_map(parse_seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4]);
+        assert!(content.lines().all(hash_matches));
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

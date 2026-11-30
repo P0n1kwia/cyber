@@ -1,6 +1,7 @@
 
 
 use crate::{
+    client_ip::ClientIp,
     db,
     error::{AppError, AppResult},
     models::{Permission, User, now},
@@ -13,6 +14,7 @@ use axum::{
     http::{HeaderMap, header, request::Parts},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use std::net::IpAddr;
 use sha2::{Digest, Sha256};
 
 const COOKIE_NAME: &str = "sid";
@@ -67,14 +69,16 @@ pub struct AuthUser {
     pub user: User,
     pub token_hash: String,
     pub needs_password_change: bool,
+    /// Adres, z którego przyszło żądanie (do dziennika zdarzeń).
+    pub ip: IpAddr,
 }
 
 fn unauthenticated() -> AppError {
     AppError::unauthorized("unauthenticated", "Wymagane logowanie.")
 }
 
-fn load_session(headers: &HeaderMap, st: &AppState) -> AppResult<AuthUser> {
-    let token = token_from_headers(headers).ok_or_else(unauthenticated)?;
+fn load_session(parts: &Parts, st: &AppState) -> AppResult<AuthUser> {
+    let token = token_from_headers(&parts.headers).ok_or_else(unauthenticated)?;
     let token_hash = hash_token(&token);
     let t = now();
 
@@ -124,6 +128,7 @@ fn load_session(headers: &HeaderMap, st: &AppState) -> AppResult<AuthUser> {
         user,
         token_hash,
         needs_password_change,
+        ip: ClientIp::from_parts(parts).0,
     })
 }
 
@@ -138,7 +143,7 @@ impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
-        let auth = load_session(&parts.headers, st)?;
+        let auth = load_session(parts, st)?;
         if auth.needs_password_change {
             return Err(AppError::forbidden(
                 "password_change_required",
@@ -153,13 +158,17 @@ impl FromRequestParts<AppState> for RestrictedUser {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
-        Ok(RestrictedUser(load_session(&parts.headers, st)?))
+        Ok(RestrictedUser(load_session(parts, st)?))
     }
 }
 
 impl CurrentUser {
     pub fn user(&self) -> &User {
         &self.0.user
+    }
+
+    pub fn ip(&self) -> IpAddr {
+        self.0.ip
     }
 
     /// Sprawdzenie uprawnienia po stronie serwera; brak uprawnienia = 403.
