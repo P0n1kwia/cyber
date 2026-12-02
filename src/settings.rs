@@ -95,3 +95,38 @@ pub fn save(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+
+pub fn diff(old: &Settings, new: &Settings) -> Vec<String> {
+    let (serde_json::Value::Object(old), serde_json::Value::Object(new)) = (
+        serde_json::to_value(old).unwrap_or_default(),
+        serde_json::to_value(new).unwrap_or_default(),
+    ) else {
+        return vec![];
+    };
+    new.iter()
+        .filter_map(|(key, value)| match old.get(key) {
+            Some(prev) if prev == value => None,
+            Some(prev) => Some(format!("{key}: {prev}→{value}")),
+            None => Some(format!("{key}: →{value}")),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_lists_only_changed_fields() {
+        let old = Settings::default();
+        let new = Settings {
+            min_length: 8,
+            forbid_repeats: true,
+            ..old.clone()
+        };
+        let mut d = diff(&old, &new);
+        d.sort();
+        assert_eq!(d, ["forbid_repeats: false→true", "min_length: 15→8"]);
+        assert!(diff(&old, &old).is_empty());
+    }
+}
