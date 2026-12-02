@@ -67,6 +67,13 @@ impl IntoResponse for AppError {
 }
 
 
+impl From<std::io::Error> for AppError {
+    fn from(e: std::io::Error) -> Self {
+        eprintln!("błąd zapisu dziennika zdarzeń: {e}");
+        AppError::internal()
+    }
+}
+
 impl From<rusqlite::Error> for AppError {
     fn from(e: rusqlite::Error) -> Self {
         eprintln!("błąd bazy danych: {e}");

@@ -1,6 +1,7 @@
 
 
 use crate::{
+    audit::{Action, AuditEvent, Outcome},
     client_ip::ClientIp,
     db,
     error::{AppError, AppResult},
@@ -104,6 +105,16 @@ fn load_session(parts: &Parts, st: &AppState) -> AppResult<AuthUser> {
     // Wygaśnięcie po bezczynności.
     if t - last_activity > cfg.session_idle_minutes as i64 * 60 {
         delete(&conn, &token_hash)?;
+        let username = db::find_user_by_id(&conn, user_id)?.map(|u| u.username);
+        st.record(
+            AuditEvent::new(Action::Logout, Outcome::Success)
+                .user(username.unwrap_or_else(|| format!("id={user_id}")))
+                .ip(ClientIp::from_parts(parts).0)
+                .desc(format!(
+                    "automatyczne wylogowanie – sesja wygasła po {} min bezczynności",
+                    cfg.session_idle_minutes
+                )),
+        )?;
         return Err(AppError::unauthorized(
             "session_expired",
             "Sesja wygasła z powodu bezczynności. Zaloguj się ponownie.",

@@ -1,4 +1,5 @@
 use crate::{
+    audit::{Action, AuditEvent, Outcome},
     canary,
     client_ip::ClientIp,
     db,
@@ -19,6 +20,7 @@ use axum::{
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::net::IpAddr;
 
 #[derive(Deserialize)]
 pub struct LoginReq {
@@ -56,12 +58,22 @@ fn ip_limited(secs_left: i64) -> AppError {
     .with_extra(json!({ "retry_after_secs": secs_left }))
 }
 
+/// Wpis dziennika o próbie logowania. Hasło ani kod TOTP nigdy nie trafiają do opisu.
+fn login_event(outcome: Outcome, username: &str, ip: IpAddr, desc: impl Into<String>) -> AuditEvent {
+    AuditEvent::new(Action::Login, outcome)
+        .user(username)
+        .ip(ip)
+        .desc(desc)
+}
+
 /// POST /api/login – identyfikacja (login) i uwierzytelnienie (hasło).
 pub async fn login(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
     Json(req): Json<LoginReq>,
 ) -> AppResult<Response> {
+    let username = req.username.trim();
+    let failed = |desc: &str| login_event(Outcome::Failure, username, ip, desc);
 
     if req.username.trim().eq_ignore_ascii_case(canary::TRAP_USERNAME) {
         canary::trap_triggered(req.username.trim());
@@ -69,7 +81,7 @@ pub async fn login(
 
     // Wypełnione pole-pułapka = bot. Odrzucamy przed jakąkolwiek weryfikacją i nie zliczamy próby na koncie.
     if !req.website.trim().is_empty() {
-        eprintln!("honeypot: wypełnione ukryte pole przy logowaniu na „{}”", req.username.trim());
+        st.record(failed("wykryto bota – wypełnione ukryte pole formularza"))?;
         return Err(AppError::forbidden(
             "bot_detected",
             "Wykryto automatyczne żądanie. Logowanie odrzucone.",
@@ -78,18 +90,28 @@ pub async fn login(
 
     
     if let Some(secs_left) = st.ip_limiter().blocked_for(ip, now()) {
+        st.record(failed(&format!(
+            "odrzucone – limit nieudanych prób z adresu IP (jeszcze {secs_left} s)"
+        )))?;
         return Err(ip_limited(secs_left));
     }
 
     // CAPTCHA przed blokadą i hasłem: bot bez tokenu nie sprawdza haseł ani nie liczy hashy Argon2.
-    st.captcha().require(&req.captcha_token).await?;
+    if let Err(e) = st.captcha().require(&req.captcha_token).await {
+        st.record(failed("weryfikacja CAPTCHA nieudana"))?;
+        return Err(e);
+    }
 
-    let user = db::find_user_by_username(&st.conn(), req.username.trim())?;
+    let user = db::find_user_by_username(&st.conn(), username)?;
     let user_id = user.as_ref().map(|u| u.id);
     let t = now();
 
     // Konto zablokowane po zbyt wielu błędnych próbach: nie sprawdzamy hasła, podajemy czas do końca blokady.
     if let Some(u) = user.as_ref().filter(|u| u.locked_until > t) {
+        st.record(failed(&format!(
+            "konto zablokowane czasowo po błędnych próbach (jeszcze {} s)",
+            u.locked_until - t
+        )))?;
         return Err(account_locked(u.locked_until - t));
     }
 
@@ -102,12 +124,30 @@ pub async fn login(
     let Some(user) = user.filter(|_| password_ok) else {
         // Każde błędne logowanie (także na nieistniejący login) wlicza się do limitu adresu IP.
         st.ip_limiter().record_failure(ip, t);
+        // W dzienniku rozróżniamy przypadki (do wykrywania ataków); użytkownik dostaje ten sam komunikat.
+        let Some(id) = user_id else {
+            st.record(failed("nieistniejący login"))?;
+            return Err(AppError::unauthorized(
+                "invalid_credentials",
+                "Login lub hasło niepoprawne",
+            ));
+        };
+        st.record(failed("błędne hasło"))?;
         // Błędne hasło do istniejącego konta wlicza się do limitu prób konta.
-        if let Some(id) = user_id {
+        {
             let conn = st.conn();
             let max_attempts = settings::load(&conn)?.max_login_attempts;
             let locked_until = db::register_failed_login(&conn, id, max_attempts, t)?;
             if locked_until > t {
+                st.record(
+                    AuditEvent::new(Action::AccountLocked, Outcome::Success)
+                        .user(username)
+                        .ip(ip)
+                        .desc(format!(
+                            "blokada konta na {} s po {max_attempts} nieudanych próbach logowania",
+                            locked_until - t
+                        )),
+                )?;
                 return Err(account_locked(locked_until - t));
             }
         }
@@ -122,13 +162,16 @@ pub async fn login(
     }
 
     // Poniższe komunikaty zobaczy tylko ktoś, kto podał poprawne hasło.
+    let failed = |desc: &str| login_event(Outcome::Failure, &user.username, ip, desc);
     if user.is_blocked {
+        st.record(failed("poprawne hasło, ale konto zablokowane przez administratora"))?;
         return Err(AppError::forbidden(
             "account_blocked",
             "Konto jest zablokowane. Skontaktuj się z administratorem.",
         ));
     }
     if user.one_time_expires_at.is_some_and(|expires| t > expires) {
+        st.record(failed("hasło jednorazowe wygasło"))?;
         return Err(AppError::forbidden(
             "one_time_expired",
             "Hasło jednorazowe wygasło. Poproś administratora o nowe.",
@@ -138,6 +181,16 @@ pub async fn login(
     let conn = st.conn();
     let cfg = settings::load(&conn)?;
     let token = session::create(&conn, user.id, user.totp_enabled)?;
+    st.record(login_event(
+        Outcome::Success,
+        &user.username,
+        ip,
+        if user.totp_enabled {
+            "hasło poprawne – oczekiwanie na kod TOTP"
+        } else {
+            "zalogowano"
+        },
+    ))?;
     Ok((
         [(header::SET_COOKIE, session::cookie_set(&token))],
         Json(json!({
@@ -156,6 +209,7 @@ pub struct TotpReq {
 /// POST /api/login/totp – drugi krok logowania: kod z aplikacji.
 pub async fn login_totp(
     State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<TotpReq>,
 ) -> AppResult<Json<Value>> {
@@ -202,6 +256,12 @@ pub async fn login_totp(
                 rusqlite::params![t, token_hash],
             )?;
             let cfg = settings::load(&conn)?;
+            st.record(login_event(
+                Outcome::Success,
+                &user.username,
+                ip,
+                "zalogowano (kod TOTP poprawny)",
+            ))?;
             Ok(Json(json!({
                 "status": "ok",
                 "must_change_password": session::needs_password_change(&user, &cfg, t),
@@ -209,6 +269,16 @@ pub async fn login_totp(
         }
         None if attempts + 1 >= session::MAX_TOTP_ATTEMPTS => {
             session::delete(&conn, &token_hash)?; // po 5 błędach trzeba zacząć od hasła
+            st.record(login_event(
+                Outcome::Failure,
+                &user.username,
+                ip,
+                format!(
+                    "błędny kod TOTP ({}/{}) – logowanie przerwane",
+                    attempts + 1,
+                    session::MAX_TOTP_ATTEMPTS
+                ),
+            ))?;
             Err(AppError::unauthorized(
                 "too_many_totp",
                 "Zbyt wiele błędnych kodów. Zaloguj się ponownie.",
@@ -219,6 +289,16 @@ pub async fn login_totp(
                 "UPDATE sessions SET totp_attempts = totp_attempts + 1 WHERE token_hash = ?1",
                 [&token_hash],
             )?;
+            st.record(login_event(
+                Outcome::Failure,
+                &user.username,
+                ip,
+                format!(
+                    "błędny kod TOTP ({}/{})",
+                    attempts + 1,
+                    session::MAX_TOTP_ATTEMPTS
+                ),
+            ))?;
             Err(AppError::unauthorized("invalid_totp", "Nieprawidłowy kod."))
         }
     }
@@ -230,9 +310,31 @@ pub async fn captcha_config(State(st): State<AppState>) -> Json<Value> {
 }
 
 /// POST /api/logout – usuwa sesję z bazy, więc token przestaje działać.
-pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
+pub async fn logout(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> AppResult<Response> {
     if let Some(token) = session::token_from_headers(&headers) {
-        session::delete(&st.conn(), &session::hash_token(&token))?;
+        let token_hash = session::hash_token(&token);
+        let conn = st.conn();
+        let username: Option<String> = conn
+            .query_row(
+                "SELECT u.username FROM sessions s JOIN users u ON u.id = s.user_id \
+                 WHERE s.token_hash = ?1",
+                [&token_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        session::delete(&conn, &token_hash)?;
+        if let Some(username) = username {
+            st.record(
+                AuditEvent::new(Action::Logout, Outcome::Success)
+                    .user(username)
+                    .ip(ip)
+                    .desc("wylogowano"),
+            )?;
+        }
     }
     Ok((
         [(header::SET_COOKIE, session::cookie_clear())],
