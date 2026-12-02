@@ -375,17 +375,30 @@ pub async fn change_password(
     Json(req): Json<ChangePasswordReq>,
 ) -> AppResult<Json<Value>> {
     let user = auth.user;
+    // Hasła (stare, nowe, ich długość) nigdy nie trafiają do dziennika – tylko powód odrzucenia.
+    let event = |outcome, desc: &str| {
+        AuditEvent::new(Action::PasswordChange, outcome)
+            .user(user.username.as_str())
+            .ip(auth.ip)
+            .desc(desc)
+    };
+    let failed = |desc: &str| event(Outcome::Failure, desc);
 
     // CAPTCHA najpierw: bot bez tokenu nie zmusi serwera do liczenia hashy Argon2.
-    st.captcha().require(&req.captcha_token).await?;
+    if let Err(e) = st.captcha().require(&req.captcha_token).await {
+        st.record(failed("weryfikacja CAPTCHA nieudana"))?;
+        return Err(e);
+    }
 
     if req.new_password != req.new_password_confirm {
+        st.record(failed("nowe hasła nie są identyczne"))?;
         return Err(AppError::bad_request(
             "mismatch",
             "Nowe hasła nie są identyczne.",
         ));
     }
     if !password::verify_async(req.old_password, user.password_hash.clone()).await {
+        st.record(failed("błędne obecne hasło"))?;
         return Err(AppError::bad_request(
             "invalid_old_password",
             "Obecne hasło jest niepoprawne.",
@@ -402,6 +415,11 @@ pub async fn change_password(
     };
     let violations = policy::validate(&req.new_password, &user.username, &cfg);
     if !violations.is_empty() {
+        // Same komunikaty polityki zawierają m.in. długość hasła, więc zapisujemy tylko ich liczbę.
+        st.record(failed(&format!(
+            "nowe hasło niezgodne z polityką (liczba naruszeń: {})",
+            violations.len()
+        )))?;
         return Err(
             AppError::bad_request("weak_password", "Hasło nie spełnia wymagań polityki.")
                 .with_extra(json!({ "violations": violations })),
@@ -410,6 +428,7 @@ pub async fn change_password(
 
     // Historia zawiera też hasło aktualne, więc nowe musi się różnić od każdego dotychczasowego.
     if password::matches_any_async(req.new_password.clone(), history).await {
+        st.record(failed("nowe hasło było już używane"))?;
         return Err(AppError::bad_request(
             "password_reused",
             "Nowe hasło musi różnić się od poprzednich haseł.",
@@ -421,5 +440,13 @@ pub async fn change_password(
         AppError::internal()
     })?;
     db::set_password(&st.conn(), user.id, &new_hash, false, None)?;
+    st.record(event(
+        Outcome::Success,
+        if auth.needs_password_change {
+            "hasło zmienione (zmiana wymuszona)"
+        } else {
+            "hasło zmienione"
+        },
+    ))?;
     Ok(Json(json!({ "ok": true })))
 }

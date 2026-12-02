@@ -1,6 +1,7 @@
 
 
 use crate::{
+    audit::{Action, AuditEvent, Outcome},
     db,
     error::{AppError, AppResult},
     models::now,
@@ -16,6 +17,13 @@ use serde_json::{Value, json};
 
 fn clean_code(code: &str) -> String {
     code.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn totp_event(action: Action, outcome: Outcome, cu: &CurrentUser, desc: &str) -> AuditEvent {
+    AuditEvent::new(action, outcome)
+        .user(cu.user().username.as_str())
+        .ip(cu.ip())
+        .desc(desc)
 }
 
 /// POST /api/totp/setup – generuje sekret (jeszcze nieaktywny) i kod QR.
@@ -69,9 +77,23 @@ pub async fn totp_enable(
                 "UPDATE users SET totp_enabled = 1, totp_last_step = ?1 WHERE id = ?2",
                 params![step, user.id],
             )?;
+            st.record(totp_event(
+                Action::TotpEnable,
+                Outcome::Success,
+                &cu,
+                "włączono uwierzytelnianie dwuskładnikowe",
+            ))?;
             Ok(Json(json!({ "ok": true })))
         }
-        None => Err(AppError::bad_request("invalid_totp", "Nieprawidłowy kod.")),
+        None => {
+            st.record(totp_event(
+                Action::TotpEnable,
+                Outcome::Failure,
+                &cu,
+                "błędny kod potwierdzający",
+            ))?;
+            Err(AppError::bad_request("invalid_totp", "Nieprawidłowy kod."))
+        }
     }
 }
 
@@ -89,6 +111,12 @@ pub async fn totp_disable(
 ) -> AppResult<Json<Value>> {
     let user = cu.user().clone();
     if !password::verify_async(req.password, user.password_hash.clone()).await {
+        st.record(totp_event(
+            Action::TotpDisable,
+            Outcome::Failure,
+            &cu,
+            "błędne hasło",
+        ))?;
         return Err(AppError::bad_request(
             "invalid_password",
             "Hasło jest niepoprawne.",
@@ -111,11 +139,23 @@ pub async fn totp_disable(
     )
     .is_none()
     {
+        st.record(totp_event(
+            Action::TotpDisable,
+            Outcome::Failure,
+            &cu,
+            "błędny kod TOTP",
+        ))?;
         return Err(AppError::bad_request("invalid_totp", "Nieprawidłowy kod."));
     }
     conn.execute(
         "UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = 0 WHERE id = ?1",
         [user.id],
     )?;
+    st.record(totp_event(
+        Action::TotpDisable,
+        Outcome::Success,
+        &cu,
+        "wyłączono uwierzytelnianie dwuskładnikowe",
+    ))?;
     Ok(Json(json!({ "ok": true })))
 }
