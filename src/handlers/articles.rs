@@ -82,8 +82,8 @@ pub async fn remove(
     if !(role.has(Permission::ArticlesDeleteAny)
         || (own && role.has(Permission::ArticlesDeleteOwn)))
     {
-        return Err(AppError::forbidden(
-            "forbidden",
+        return Err(cu.deny(
+            &format!("usunięcie cudzego artykułu id={id}"),
             "Brak uprawnień do usunięcia tego artykułu.",
         ));
     }

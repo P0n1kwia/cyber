@@ -75,8 +75,18 @@ pub async fn login(
     let username = req.username.trim();
     let failed = |desc: &str| login_event(Outcome::Failure, username, ip, desc);
 
-    if req.username.trim().eq_ignore_ascii_case(canary::TRAP_USERNAME) {
-        canary::trap_triggered(req.username.trim());
+    if username.eq_ignore_ascii_case(canary::TRAP_USERNAME) {
+        let alert_sent = canary::trap_triggered(username);
+        st.record(
+            AuditEvent::new(Action::TrapAccount, Outcome::Failure)
+                .user(username)
+                .ip(ip)
+                .desc(if alert_sent {
+                    "próba logowania na konto-pułapkę – wysłano alert Canarytoken"
+                } else {
+                    "próba logowania na konto-pułapkę – brak CANARY_URL, alert niewysłany"
+                }),
+        )?;
     }
 
     // Wypełnione pole-pułapka = bot. Odrzucamy przed jakąkolwiek weryfikacją i nie zliczamy próby na koncie.

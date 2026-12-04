@@ -2,6 +2,7 @@ mod account;
 mod admin;
 mod articles;
 mod auth;
+mod logs;
 
 use crate::state::AppState;
 use axum::{
@@ -63,6 +64,9 @@ pub fn router(state: AppState) -> Router {
             "/api/admin/settings",
             get(admin::get_settings).put(admin::put_settings),
         )
+        .route("/api/admin/logs", get(logs::list))
+        .route("/api/admin/logs/export", get(logs::export))
+        .route("/api/admin/logs/verify", post(logs::verify))
         // artykuły – zasób do pokazania ról Redaktor / Czytelnik
         .route("/api/articles", get(articles::list).post(articles::create))
         .route("/api/articles/{id}", delete(articles::remove))

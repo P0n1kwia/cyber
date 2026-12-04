@@ -4,11 +4,11 @@ use std::time::Duration;
 pub const TRAP_USERNAME: &str = "admin.backup";
 
 
-pub fn trap_triggered(attempted_login: &str) {
+pub fn trap_triggered(attempted_login: &str) -> bool {
     eprintln!("CANARY: próba logowania na konto-pułapkę „{attempted_login}”");
     let Some(url) = std::env::var("CANARY_URL").ok().filter(|u| !u.is_empty()) else {
         eprintln!("CANARY: brak zmiennej CANARY_URL – alert nie zostanie wysłany");
-        return;
+        return false;
     };
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
@@ -24,4 +24,5 @@ pub fn trap_triggered(attempted_login: &str) {
             Err(e) => eprintln!("CANARY: nie udało się wysłać alertu: {e}"),
         }
     });
+    true
 }

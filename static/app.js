@@ -18,6 +18,7 @@ function h(tag, props = {}, ...kids) {
   return el;
 }
 const field = (label, input) => h('label', {}, label, input);
+const fmtTime = (sec) => new Date(sec * 1000).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'medium' });
 const fmtDate = (sec) => new Date(sec * 1000).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' });
 const can = (permission) => state.me.permissions.includes(permission);
 
@@ -201,6 +202,7 @@ function renderForcedChange() {
 function renderApp() {
   const tabs = [['articles', 'Artykuły'], ['account', 'Moje konto']];
   if (can('users.manage')) tabs.push(['admin', 'Administracja']);
+  if (can('logs.read')) tabs.push(['logs', 'Dziennik']);
   const content = h('section');
   app.replaceChildren(
     h('header', { class: 'bar' },
@@ -212,7 +214,7 @@ function renderApp() {
       onclick: () => { state.tab = id; renderApp(); },
     }, label))),
     content);
-  ({ articles: renderArticles, account: renderAccount, admin: renderAdmin })[state.tab](content);
+  ({ articles: renderArticles, account: renderAccount, admin: renderAdmin, logs: renderLogs })[state.tab](content);
 }
 
 // ---- artykuły ----------------------------------------------------------------
@@ -466,6 +468,115 @@ function settingsCard(s) {
   field('Czas bezczynności sesji (minuty)', idle),
   field('Błędne logowania do blokady konta na 15 minut', maxAttempts),
   h('button', { type: 'submit' }, 'Zapisz ustawienia'), msg);
+}
+
+const emptyLogFilter = () => ({ user: '', from: '', to: '', action: '', result: '' });
+
+function logQuery(f) {
+  const p = new URLSearchParams();
+  const epoch = (date, time) => Math.floor(new Date(`${date}T${time}`).getTime() / 1000);
+  if (f.user.trim()) p.set('user', f.user.trim());
+  if (f.from) p.set('from', epoch(f.from, '00:00:00'));
+  if (f.to) p.set('to', epoch(f.to, '23:59:59'));
+  if (f.action) p.set('action', f.action);
+  if (f.result) p.set('result', f.result);
+  return p.toString();
+}
+
+async function exportLogs(f, msg) {
+  const res = await fetch('/api/admin/logs/export?' + logQuery(f));
+  if (!res.ok) {
+    let data = {};
+    try { data = await res.json(); } catch { /* brak treści */ }
+    if (res.status === 401) return renderLogin(data.message);
+    return show(msg, 'error', errBox({ status: res.status, data }));
+  }
+  const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] ?? 'dziennik.csv';
+  const url = URL.createObjectURL(await res.blob());
+  const link = h('a', { href: url, download: name });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  show(msg, 'ok', `Zapisano plik ${name}.`);
+}
+
+async function verifyLogs() {
+  const r = await api('POST', '/admin/logs/verify');
+  state.logVerify = { at: Date.now() / 1000, r };
+  renderApp();
+}
+
+function verifyBox() {
+  if (!state.logVerify) return null;
+  const { at, r } = state.logVerify;
+  const box = h('div', { class: 'msg' });
+  if (!r.ok) show(box, 'error', errBox(r));
+  else if (r.data.intact) {
+    show(box, 'ok', `Dziennik nienaruszony – sprawdzono ${r.data.entries} wpisów ` +
+      `(skrót MD5 każdego wpisu i ciągłość numeracji), ${fmtTime(at)}.`);
+  } else {
+    show(box, 'error', h('span', {},
+      `Wykryto ingerencję w dziennik (${fmtTime(at)}) – problemów: ${r.data.issues.length}.`,
+      h('ul', {}, r.data.issues.map((i) => h('li', {}, i.message)))));
+  }
+  return box;
+}
+
+async function renderLogs(el) {
+  const f = (state.logFilter ??= emptyLogFilter());
+  const r = await api('GET', '/admin/logs?' + logQuery(f));
+  if (!r.ok) return el.replaceChildren(h('div', { class: 'msg error' }, errBox(r)));
+  const { entries, matched, total, malformed, limit, actions } = r.data;
+
+  const user = h('input', { value: f.user, autocomplete: 'off', placeholder: 'login lub fragment' });
+  const from = h('input', { type: 'date', value: f.from });
+  const to = h('input', { type: 'date', value: f.to });
+  const option = (value, label, current) => h('option', { value, selected: value === current }, label);
+  const action = h('select', {}, option('', 'wszystkie', f.action), actions.map((a) => option(a, a, f.action)));
+  const result = h('select', {}, option('', 'wszystkie', f.result),
+    option('SUKCES', 'SUKCES', f.result), option('BŁĄD', 'BŁĄD', f.result));
+  const filters = h('form', {
+    class: 'filters',
+    onsubmit: (e) => {
+      e.preventDefault();
+      state.logFilter = { user: user.value, from: from.value, to: to.value, action: action.value, result: result.value };
+      renderApp();
+    },
+  }, field('Użytkownik', user), field('Od', from), field('Do', to), field('Typ zdarzenia', action),
+  field('Wynik', result),
+  h('div', { class: 'row' }, h('button', { type: 'submit' }, 'Filtruj'),
+    h('button', { type: 'button', class: 'secondary', onclick: () => { state.logFilter = emptyLogFilter(); renderApp(); } },
+      'Wyczyść'),
+    h('span', { class: 'grow' }),
+    can('logs.verify') && h('button', { type: 'button', class: 'secondary', onclick: verifyLogs }, 'Weryfikuj integralność'),
+    h('button', { type: 'button', class: 'secondary', onclick: () => exportLogs(f, msg) }, 'Eksportuj do CSV')));
+  const msg = h('div', { class: 'msg' });
+
+  let summary = `Pasujące wpisy: ${matched} z ${total}.`;
+  if (matched > entries.length) summary += ` Pokazano ${entries.length} najnowszych (limit ${limit}).`;
+  if (malformed) summary += ` Nieczytelne linie w pliku: ${malformed}.`;
+
+  const rows = entries.map((e) => h('tr', e.intact ? {} : { class: 'tampered', title: 'Skrót MD5 nie zgadza się z treścią wpisu' },
+    h('td', { class: 'num' }, e.seq),
+    h('td', { class: 'nowrap', title: `${e.time} (UTC)` }, fmtTime(e.at)),
+    h('td', {}, e.user),
+    h('td', { class: 'nowrap' }, e.ip),
+    h('td', {}, h('code', {}, e.action)),
+    h('td', { class: 'nowrap' }, h('span', { class: e.result === 'SUKCES' ? 'tag' : 'tag bad' }, e.result)),
+    h('td', { class: 'desc' }, e.desc)));
+
+  el.replaceChildren(h('div', { class: 'block wide' },
+    h('h2', {}, 'Dziennik zdarzeń bezpieczeństwa'),
+    filters,
+    verifyBox(),
+    msg,
+    h('p', { class: 'muted' }, summary),
+    entries.length
+      ? h('div', { class: 'table-wrap' }, h('table', { class: 'logs' },
+        h('thead', {}, h('tr', {}, ['Nr', 'Czas', 'Użytkownik', 'IP', 'Zdarzenie', 'Wynik', 'Opis'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, rows)))
+      : h('p', { class: 'muted' }, 'Brak wpisów spełniających filtry.')));
 }
 
 // ---- start -------------------------------------------------------------------

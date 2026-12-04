@@ -173,6 +173,17 @@ td .row { gap: .1rem; flex-wrap: nowrap; }
 .tag::before { content: ""; width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
 .tag.bad { color: var(--bad); }
 
+.filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr)); gap: 0 1rem; align-items: end; }
+.filters .row { grid-column: 1 / -1; margin-bottom: 1.25rem; }
+.logs { font-size: .85rem; }
+.logs td { vertical-align: top; }
+.logs td.desc { min-width: 16rem; overflow-wrap: anywhere; }
+.logs code { padding: 0; background: none; white-space: nowrap; overflow-wrap: normal; }
+.nowrap { white-space: nowrap; }
+.num { font-variant-numeric: tabular-nums; color: var(--muted); }
+.logs tr.tampered td { background: #fbeceb; }
+.logs tr.tampered td.num { color: var(--bad); font-weight: 600; }
+
 /* ---- pozostałe -------------------------------------------------------------- */
 
 .out {

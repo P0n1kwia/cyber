@@ -23,6 +23,8 @@ pub enum Role {
 pub enum Permission {
     UsersManage,
     SettingsManage,
+    LogsRead,
+    LogsVerify,
     ArticlesRead,
     ArticlesCreate,
     ArticlesDeleteOwn,
@@ -34,6 +36,8 @@ impl Permission {
         match self {
             Permission::UsersManage => "users.manage",
             Permission::SettingsManage => "settings.manage",
+            Permission::LogsRead => "logs.read",
+            Permission::LogsVerify => "logs.verify",
             Permission::ArticlesRead => "articles.read",
             Permission::ArticlesCreate => "articles.create",
             Permission::ArticlesDeleteOwn => "articles.delete_own",
@@ -61,7 +65,14 @@ impl Role {
     pub fn permissions(self) -> &'static [Permission] {
         use Permission::*;
         match self {
-            Role::Administrator => &[UsersManage, SettingsManage, ArticlesRead, ArticlesDeleteAny],
+            Role::Administrator => &[
+                UsersManage,
+                SettingsManage,
+                LogsRead,
+                LogsVerify,
+                ArticlesRead,
+                ArticlesDeleteAny,
+            ],
             Role::Redaktor => &[ArticlesRead, ArticlesCreate, ArticlesDeleteOwn],
             Role::Czytelnik => &[ArticlesRead],
         }

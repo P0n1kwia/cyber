@@ -72,6 +72,7 @@ pub struct AuthUser {
     pub needs_password_change: bool,
     /// Adres, z którego przyszło żądanie (do dziennika zdarzeń).
     pub ip: IpAddr,
+    pub request: String,
 }
 
 fn unauthenticated() -> AppError {
@@ -140,11 +141,12 @@ fn load_session(parts: &Parts, st: &AppState) -> AppResult<AuthUser> {
         token_hash,
         needs_password_change,
         ip: ClientIp::from_parts(parts).0,
+        request: format!("{} {}", parts.method, parts.uri.path()),
     })
 }
 
 
-pub struct CurrentUser(pub AuthUser);
+pub struct CurrentUser(pub AuthUser, AppState);
 
 /// Zalogowany użytkownik także w trakcie wymuszonej zmiany hasła
 /// (używany tylko w /api/me i /api/change-password).
@@ -161,7 +163,7 @@ impl FromRequestParts<AppState> for CurrentUser {
                 "Musisz najpierw zmienić hasło.",
             ));
         }
-        Ok(CurrentUser(auth))
+        Ok(CurrentUser(auth, st.clone()))
     }
 }
 
@@ -187,10 +189,25 @@ impl CurrentUser {
         if self.user().role.has(permission) {
             Ok(())
         } else {
-            Err(AppError::forbidden(
-                "forbidden",
+            Err(self.deny(
+                &format!("brak uprawnienia {}", permission.as_str()),
                 "Brak uprawnień do wykonania tej operacji.",
             ))
+        }
+    }
+
+    pub fn deny(&self, reason: &str, message: &str) -> AppError {
+        let event = AuditEvent::new(Action::AccessDenied, Outcome::Failure)
+            .user(self.user().username.as_str())
+            .ip(self.ip())
+            .desc(format!(
+                "{} – {reason} (rola: {})",
+                self.0.request,
+                self.user().role.as_str()
+            ));
+        match self.1.record(event) {
+            Ok(()) => AppError::forbidden("forbidden", message.to_string()),
+            Err(e) => e.into(),
         }
     }
 }
