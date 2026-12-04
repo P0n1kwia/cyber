@@ -182,6 +182,12 @@ td .row { gap: .1rem; flex-wrap: nowrap; }
 .nowrap { white-space: nowrap; }
 .num { font-variant-numeric: tabular-nums; color: var(--muted); }
 .logs tr.tampered td { background: #fbeceb; }
+.alerts { margin: -1rem 0 2rem; border-left: 4px solid var(--bad); background: #fbeceb; }
+.alerts:empty { display: none; }
+.alert-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .9rem; padding: .65rem 1rem; color: var(--bad); }
+.alert-item + .alert-item { border-top: 1px solid #f1d3cf; }
+.alert-item .when { font-size: .85rem; color: var(--muted); }
+.logs tr.open td.num { color: var(--bad); font-weight: 600; }
 .logs tr.tampered td.num { color: var(--bad); font-weight: 600; }
 
 /* ---- pozostałe -------------------------------------------------------------- */

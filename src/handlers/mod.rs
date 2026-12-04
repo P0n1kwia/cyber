@@ -1,5 +1,6 @@
 mod account;
 mod admin;
+mod alerts;
 mod articles;
 mod auth;
 mod logs;
@@ -67,6 +68,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/admin/logs", get(logs::list))
         .route("/api/admin/logs/export", get(logs::export))
         .route("/api/admin/logs/verify", post(logs::verify))
+        .route("/api/admin/alerts", get(alerts::list))
+        .route("/api/admin/alerts/{id}/ack", post(alerts::acknowledge))
         // artykuły – zasób do pokazania ról Redaktor / Czytelnik
         .route("/api/articles", get(articles::list).post(articles::create))
         .route("/api/articles/{id}", delete(articles::remove))

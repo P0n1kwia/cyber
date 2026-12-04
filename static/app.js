@@ -2,7 +2,8 @@
 
 
 const app = document.getElementById('app');
-const state = { me: null, tab: 'articles', otp: null };
+const state = { me: null, tab: 'articles', otp: null, alerts: [] };
+let alertsTimer = null;
 
 // ---- pomocnicze -------------------------------------------------------------
 
@@ -158,7 +159,7 @@ async function enterApp() {
   if (!r.ok) return renderLogin();
   state.me = r.data;
   if (state.me.must_change_password) renderForcedChange();
-  else { state.tab = 'articles'; renderApp(); }
+  else { state.tab = 'articles'; renderApp(); startAlerts(); }
 }
 
 // ---- zmiana hasła ------------------------------------------------------------
@@ -213,6 +214,7 @@ function renderApp() {
       class: 'tab' + (state.tab === id ? ' active' : ''),
       onclick: () => { state.tab = id; renderApp(); },
     }, label))),
+    alertsBanner(),
     content);
   ({ articles: renderArticles, account: renderAccount, admin: renderAdmin, logs: renderLogs })[state.tab](content);
 }
@@ -333,8 +335,8 @@ function totpCard() {
 async function renderAdmin(el) {
   const [users, cfg] = await Promise.all([api('GET', '/admin/users'), api('GET', '/admin/settings')]);
   if (!users.ok) return el.replaceChildren(h('div', { class: 'msg error' }, errBox(users)));
-  el.replaceChildren(...[otpBox(), usersCard(users.data.users), createUserCard(), cfg.ok && settingsCard(cfg.data)]
-    .filter(Boolean));
+  el.replaceChildren(...[otpBox(), can('alerts.manage') && alertsCard(), usersCard(users.data.users), createUserCard(),
+    cfg.ok && settingsCard(cfg.data)].filter(Boolean));
 }
 
 function otpBox() {
@@ -468,6 +470,62 @@ function settingsCard(s) {
   field('Czas bezczynności sesji (minuty)', idle),
   field('Błędne logowania do blokady konta na 15 minut', maxAttempts),
   h('button', { type: 'submit' }, 'Zapisz ustawienia'), msg);
+}
+
+function startAlerts() {
+  clearInterval(alertsTimer);
+  state.alerts = [];
+  if (!can('alerts.manage')) return;
+  refreshAlerts();
+  alertsTimer = setInterval(refreshAlerts, 10000);
+}
+
+async function refreshAlerts() {
+  if (!state.me) return clearInterval(alertsTimer);
+  const r = await api('GET', '/admin/alerts');
+  if (!r.ok) return;
+  const before = JSON.stringify(state.alerts);
+  state.alerts = r.data.alerts;
+  if (JSON.stringify(state.alerts) === before) return;
+  document.getElementById('alerts')?.replaceWith(alertsBanner());
+  document.getElementById('alerts-card')?.replaceWith(alertsCard());
+}
+
+async function ackAlert(id) {
+  const r = await api('POST', `/admin/alerts/${id}/ack`);
+  if (!r.ok && r.status !== 409) return alert(r.data.message);
+  await refreshAlerts();
+}
+
+const alertDetails = (a) => a.message + (a.user ? ` – konto: ${a.user}` : '') + (a.ip ? `, IP: ${a.ip}` : '');
+
+function alertsBanner() {
+  const open = state.alerts.filter((a) => !a.acknowledged_by);
+  return h('div', { id: 'alerts', class: 'alerts', role: open.length ? 'alert' : null },
+    open.map((a) => h('div', { class: 'alert-item' },
+      h('strong', {}, `Alert #${a.id}`),
+      h('span', { class: 'when' }, `${fmtTime(a.at)} · ${a.rule}`),
+      h('span', { class: 'grow' }, alertDetails(a)),
+      h('button', { class: 'plain', onclick: () => ackAlert(a.id) }, 'Potwierdź'))));
+}
+
+function alertsCard() {
+  const list = state.alerts;
+  const rows = list.map((a) => h('tr', a.acknowledged_by ? {} : { class: 'open' },
+    h('td', { class: 'num' }, a.id),
+    h('td', { class: 'nowrap' }, fmtTime(a.at)),
+    h('td', {}, h('code', {}, a.rule)),
+    h('td', { class: 'desc' }, alertDetails(a)),
+    h('td', {}, a.acknowledged_by
+      ? h('span', { class: 'sub' }, `potwierdził ${a.acknowledged_by}, ${fmtTime(a.acknowledged_at)}`)
+      : h('button', { class: 'plain danger', onclick: () => ackAlert(a.id) }, 'Potwierdź'))));
+  return h('div', { id: 'alerts-card', class: 'block wide' },
+    h('h2', {}, `Alerty bezpieczeństwa (${list.length})`),
+    list.length
+      ? h('div', { class: 'table-wrap' }, h('table', { class: 'logs' },
+        h('thead', {}, h('tr', {}, ['Nr', 'Czas', 'Reguła', 'Opis', 'Status'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, rows)))
+      : h('p', { class: 'muted' }, 'Brak alertów.'));
 }
 
 const emptyLogFilter = () => ({ user: '', from: '', to: '', action: '', result: '' });

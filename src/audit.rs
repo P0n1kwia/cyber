@@ -493,6 +493,27 @@ pub struct IntegrityReport {
     pub issues: Vec<IntegrityIssue>,
 }
 
+impl IntegrityReport {
+    pub fn summary(&self) -> (Outcome, String) {
+        if self.intact {
+            return (
+                Outcome::Success,
+                format!("dziennik nienaruszony (wpisów: {})", self.entries),
+            );
+        }
+        let first: Vec<&str> = self.issues.iter().take(3).map(|i| i.message.as_str()).collect();
+        (
+            Outcome::Failure,
+            format!(
+                "WYKRYTO INGERENCJĘ – problemów: {} ({}{})",
+                self.issues.len(),
+                first.join(" "),
+                if self.issues.len() > 3 { " …" } else { "" }
+            ),
+        )
+    }
+}
+
 fn seq_range(from: u64, to: u64) -> String {
     if from == to {
         format!("seq={from}")

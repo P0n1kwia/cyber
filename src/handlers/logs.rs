@@ -92,27 +92,13 @@ pub async fn list(
 pub async fn verify(State(st): State<AppState>, cu: CurrentUser) -> AppResult<Json<Value>> {
     cu.require(Permission::LogsVerify)?;
     let report = st.audit().verify()?;
-    let (outcome, desc) = if report.intact {
-        (
-            Outcome::Success,
-            format!(
-                "weryfikacja integralności: dziennik nienaruszony (wpisów: {})",
-                report.entries
-            ),
-        )
-    } else {
-        let first: Vec<&str> = report.issues.iter().take(3).map(|i| i.message.as_str()).collect();
-        (
-            Outcome::Failure,
-            format!(
-                "weryfikacja integralności: WYKRYTO INGERENCJĘ – problemów: {} ({}{})",
-                report.issues.len(),
-                first.join(" "),
-                if report.issues.len() > 3 { " …" } else { "" }
-            ),
-        )
-    };
-    st.record(log_event(&cu, Action::LogVerify, outcome, desc))?;
+    let (outcome, summary) = report.summary();
+    st.record(log_event(
+        &cu,
+        Action::LogVerify,
+        outcome,
+        format!("weryfikacja integralności: {summary}"),
+    ))?;
     Ok(Json(json!(report)))
 }
 

@@ -44,12 +44,23 @@ async fn main() {
 
     let audit_log = AuditLog::open(audit::LOG_FILE)
         .unwrap_or_else(|e| fail(format!("dziennik {}: {e}", audit::LOG_FILE)));
-    audit_log
-        .record(
-            &AuditEvent::new(Action::ServerStart, Outcome::Success)
-                .desc(format!("uruchomienie serwera na {ADDR}")),
-        )
-        .unwrap_or_else(|e| fail(format!("zapis do dziennika {}: {e}", audit::LOG_FILE)));
+    let report = audit_log
+        .verify()
+        .unwrap_or_else(|e| fail(format!("odczyt dziennika {}: {e}", audit::LOG_FILE)));
+    let (outcome, summary) = report.summary();
+    if !report.intact {
+        eprintln!("UWAGA: dziennik {} – {summary}", audit::LOG_FILE);
+    }
+    for event in [
+        AuditEvent::new(Action::ServerStart, Outcome::Success)
+            .desc(format!("uruchomienie serwera na {ADDR}")),
+        AuditEvent::new(Action::LogVerify, outcome)
+            .desc(format!("automatyczna weryfikacja przy starcie: {summary}")),
+    ] {
+        audit_log
+            .record(&event)
+            .unwrap_or_else(|e| fail(format!("zapis do dziennika {}: {e}", audit::LOG_FILE)));
+    }
 
     let app = authlab::build_router(AppState::new(conn, audit_log));
     let listener = tokio::net::TcpListener::bind(ADDR)
